@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="br.com.pedroflix.home.tests">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
+    <application android:label="PedroTv validation">
+        <!-- Emulator-only stand-in for the TV home content provider. Never install on a real TV. -->
+        <provider android:name="br.com.pedroflix.home.FakeTvProvider" android:authorities="android.media.tv" android:exported="true" />
+    </application>
+    <instrumentation android:name="br.com.pedroflix.home.LauncherInstrumentation" android:targetPackage="br.com.pedroflix.home" />
+    <instrumentation android:name="br.com.pedroflix.home.ArtworkInstrumentation" android:targetPackage="br.com.pedroflix.home" />
+</manifest>

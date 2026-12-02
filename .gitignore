@@ -1,0 +1,11 @@
+out/
+key.jks
+*.apk
+.DS_Store
+qa/avd/
+qa/test-classes/
+qa/instrumentation/
+qa/debloat-journal/
+qa/emulator-*.log
+qa/optimize-journal/
+qa/reports/

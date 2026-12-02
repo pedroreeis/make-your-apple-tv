@@ -1,0 +1,7 @@
+# The apps on the top row of your home screen, in order. One package name per line.
+# Apps that aren't installed are skipped, and only the first six are shown.
+# Not sure of a package name? Ask Claude: "What's the package name of <app> on my TV?"
+com.netflix.ninja
+br.com.pedroflix.tv
+com.google.android.youtube.tv
+com.globo.globotv

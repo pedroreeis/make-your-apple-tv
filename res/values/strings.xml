@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="key_service_label">Botões do controle PedroTv</string>
+    <string name="key_service_description">Permite personalizar botões físicos do controle (engrenagem, Netflix, YouTube, cores…) no Estúdio do Controle da PedroTv. Captura somente os botões que você mapeou; todos os outros passam direto. Não lê nem coleta conteúdo da tela.</string>
+</resources>

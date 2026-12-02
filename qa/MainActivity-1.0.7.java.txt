@@ -1,0 +1,1250 @@
+package br.com.pedroflix.home;
+
+import android.app.Activity;
+import android.app.ActivityManager;
+import android.animation.TimeInterpolator;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.media.tv.TvContract;
+import android.media.tv.TvInputInfo;
+import android.media.tv.TvInputManager;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
+import android.view.ViewParent;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.PathInterpolator;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextClock;
+import android.widget.TextView;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * PedroTv Home is intentionally implemented with platform Views only. There is no network,
+ * recommendation feed, analytics, background worker or third-party dependency. The visual
+ * finish comes from static vector/gradient drawing and short focus animations, keeping the
+ * launcher responsive on TVs with less than 2 GB of RAM.
+ */
+public final class MainActivity extends Activity {
+    private static final String PREFS = "pedro_home_config";
+    private static final int DESIGN_WIDTH = 1920;
+    private static final int DESIGN_HEIGHT = 1080;
+    private static final int SIDE = 104;
+    private static final int FAVORITE_COLUMNS = 4;
+    private static final int PRIMARY_COLUMNS = 5;
+    private static final int LIBRARY_COLUMNS = 6;
+    private static final int MAX_INPUTS = 3;
+    private static final int RADIUS = 28;
+    private static final String PLAY_STORE = "com.android.vending";
+    private static final String SETTINGS = "pedro:settings";
+    static final String EXTRA_OPEN_QUICK_SETTINGS = "br.com.pedroflix.home.OPEN_QUICK_SETTINGS";
+    private static final List<String> NOT_APPS = Arrays.asList(
+            "com.android.vending", "com.android.tv.settings", "com.android.tv",
+            "com.google.android.tvlauncher", "com.google.android.apps.tv.launcherx",
+            "com.google.android.leanbacklauncher", "br.com.pedroflix.home");
+
+    private static Typeface regular;
+    private static Typeface medium;
+
+    private float scale = 1f;
+    private boolean lowRamProfile;
+    private TimeInterpolator focusInterpolator;
+    private FrameLayout root;
+    private FrameLayout heroLayer;
+    private ImageView heroImage;
+    private View heroTransitionShade;
+    private FrameLayout contentLayer;
+    private FrameLayout featuredRow;
+    private View libraryScroller;
+    private ScrollView libraryScrollView;
+    private Runnable pendingLibraryAlignment;
+    private TextView focusHint;
+    private TextView loadingStatus;
+    private FrameLayout quickSettingsOverlay;
+    private FrameLayout quickSettingsSheet;
+    private final List<View> quickSettingsButtons = new ArrayList<>();
+    private View quickSettingsRestoreFocus;
+    private final List<View> dynamicWrappers = new ArrayList<>();
+    private final List<View> appCards = new ArrayList<>();
+    private final List<View> utilityCards = new ArrayList<>();
+    private final List<View> heroChrome = new ArrayList<>();
+    private final Map<String, HeroArt> heroArts = new HashMap<>();
+    private boolean dirty = true;
+    private boolean tilesBuildPosted;
+    private boolean quickSettingsVisible;
+    private boolean heroMode;
+    private long lastSettingsKeyAt;
+    private int heroGeneration;
+    private String focusedKey;
+    private String heroKey;
+
+    private final BroadcastReceiver packageChanges = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) { dirty = true; }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        saveConfig(getIntent());
+        loadFonts();
+        scale = getResources().getDisplayMetrics().widthPixels / (float) DESIGN_WIDTH;
+        ActivityManager activityManager = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+        ActivityManager.MemoryInfo memoryInfo = new ActivityManager.MemoryInfo();
+        if (activityManager != null) activityManager.getMemoryInfo(memoryInfo);
+        // Some Google TV firmwares with less than 2 GB do not set ro.config.low_ram.
+        // Physical RAM is therefore included in the adaptive profile decision.
+        lowRamProfile = activityManager != null && (activityManager.isLowRamDevice() ||
+                activityManager.getMemoryClass() <= 256 ||
+                (memoryInfo.totalMem > 0 && memoryInfo.totalMem <= 3L * 1024L * 1024L * 1024L));
+        // Fast response with a long, soft landing. All movement stays on RenderThread through
+        // ViewPropertyAnimator, with no continuously running animation.
+        focusInterpolator = new PathInterpolator(0.22f, 1f, 0.36f, 1f);
+        applyImmersiveMode();
+        getWindow().setBackgroundDrawable(background());
+
+        root = new FrameLayout(this);
+        root.setClipChildren(false);
+        root.setClipToPadding(false);
+        root.setBackgroundColor(Color.TRANSPARENT);
+        buildHeroLayer();
+        contentLayer = new FrameLayout(this);
+        contentLayer.setClipChildren(false);
+        contentLayer.setClipToPadding(false);
+        root.addView(contentLayer, new FrameLayout.LayoutParams(-1, -1));
+        buildChrome();
+        buildQuickSettings();
+        setContentView(root);
+        if (getIntent().getBooleanExtra(EXTRA_OPEN_QUICK_SETTINGS, false)) {
+            getIntent().removeExtra(EXTRA_OPEN_QUICK_SETTINGS);
+            root.post(this::showQuickSettings);
+        }
+
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_PACKAGE_ADDED);
+        filter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        filter.addAction(Intent.ACTION_PACKAGE_CHANGED);
+        filter.addDataScheme("package");
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(packageChanges, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(packageChanges, filter);
+        }
+
+        // One short entrance transition. Nothing animates continuously while the launcher is idle.
+        root.setAlpha(0f);
+        root.setTranslationY(px(lowRamProfile ? 8 : 14));
+        root.animate().alpha(1f).translationY(0f).setDuration(lowRamProfile ? 170 : 260)
+                .setInterpolator(new DecelerateInterpolator()).start();
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (saveConfig(intent)) scheduleBuildTiles();
+        if (intent.getBooleanExtra(EXTRA_OPEN_QUICK_SETTINGS, false)) {
+            intent.removeExtra(EXTRA_OPEN_QUICK_SETTINGS);
+            root.post(this::showQuickSettings);
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        applyImmersiveMode();
+        if (dirty) scheduleBuildTiles();
+        if (!quickSettingsVisible && getCurrentFocus() == null && !appCards.isEmpty()) {
+            appCards.get(0).requestFocus();
+        }
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) applyImmersiveMode();
+    }
+
+    @Override protected void onDestroy() {
+        try { unregisterReceiver(packageChanges); } catch (Exception ignored) {}
+        super.onDestroy();
+    }
+
+    @Override public void onBackPressed() {
+        if (quickSettingsVisible) {
+            hideQuickSettings();
+            return;
+        }
+        // HOME is the root of navigation. Back must never expose an empty task.
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        // Philips routes the physical gear button as SETTINGS (176) and, on this firmware,
+        // reinjects NOTIFICATION (83) through its global-key service. Debouncing prevents the
+        // same physical press from toggling the sheet twice if both events reach the Activity.
+        int code = event.getKeyCode();
+        if (event.getAction() == KeyEvent.ACTION_UP &&
+                (code == KeyEvent.KEYCODE_SETTINGS || code == KeyEvent.KEYCODE_NOTIFICATION)) {
+            long now = SystemClock.uptimeMillis();
+            if (now - lastSettingsKeyAt > 420) toggleQuickSettings();
+            lastSettingsKeyAt = now;
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override public boolean onKeyUp(int keyCode, KeyEvent event) {
+        // Dedicated Netflix/YouTube keys remain untouched and are routed by the Philips global
+        // key service. These standard assistant keys get a fallback only if they reach the HOME.
+        if (keyCode == KeyEvent.KEYCODE_ASSIST || keyCode == KeyEvent.KEYCODE_VOICE_ASSIST ||
+                keyCode == KeyEvent.KEYCODE_SEARCH) {
+            return openAssistant() || super.onKeyUp(keyCode, event);
+        }
+        return super.onKeyUp(keyCode, event);
+    }
+
+    private void applyImmersiveMode() {
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN |
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+                View.SYSTEM_UI_FLAG_FULLSCREEN |
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+    }
+
+    private void buildHeroLayer() {
+        heroLayer = new FrameLayout(this);
+        heroLayer.setClipChildren(false);
+        heroImage = heroImage();
+        heroLayer.addView(heroImage, new FrameLayout.LayoutParams(-1, -1));
+
+        heroTransitionShade = new View(this);
+        heroTransitionShade.setBackgroundColor(0xFF020408);
+        heroTransitionShade.setAlpha(0f);
+        heroLayer.addView(heroTransitionShade, new FrameLayout.LayoutParams(-1, -1));
+
+        View vignette = new View(this);
+        GradientDrawable horizontal = gradient(0xBF02060D, 0x1802060D, 0,
+                GradientDrawable.Orientation.LEFT_RIGHT);
+        GradientDrawable vertical = gradient(0x12000000, 0xE8050508, 0,
+                GradientDrawable.Orientation.TOP_BOTTOM);
+        vignette.setBackground(new LayerDrawable(new Drawable[] {horizontal, vertical}));
+        heroLayer.addView(vignette, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(heroLayer, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private ImageView heroImage() {
+        ImageView image = new ImageView(this);
+        image.setAlpha(0f);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        return image;
+    }
+
+    private void buildChrome() {
+        // Original PEDRO monogram — deliberately not an Apple mark or copied brand asset.
+        TextView monogram = text("P", 36, Color.WHITE, medium);
+        monogram.setGravity(Gravity.CENTER);
+        GradientDrawable monoBg = gradient(0xFFE62535, 0xFF9D0920, px(22), GradientDrawable.Orientation.TL_BR);
+        monogram.setBackground(monoBg);
+        monogram.setElevation(px(10));
+        contentLayer.addView(monogram, at(px(SIDE), px(58), px(58), px(58)));
+
+        TextView brand = text("PedroTv", 30, Color.WHITE, medium);
+        brand.setLetterSpacing(-0.025f);
+        contentLayer.addView(brand, at(px(SIDE + 76), px(66), -2, px(50)));
+
+        TextView homePill = text("INÍCIO", 17, 0xD9FFFFFF, medium);
+        homePill.setLetterSpacing(0.12f);
+        homePill.setGravity(Gravity.CENTER);
+        homePill.setBackground(glass(0x17FFFFFF, 0x24FFFFFF, 25));
+        contentLayer.addView(homePill, at(px(381), px(63), px(136), px(50)));
+
+        LinearLayout clockBox = new LinearLayout(this);
+        clockBox.setOrientation(LinearLayout.VERTICAL);
+        clockBox.setGravity(Gravity.RIGHT);
+        clockBox.setPadding(px(24), px(10), px(24), px(9));
+        clockBox.setBackground(glass(0x13FFFFFF, 0x20FFFFFF, 25));
+        TextClock time = clock("h:mm", "H:mm", 29, Color.WHITE, medium);
+        time.setGravity(Gravity.RIGHT);
+        time.setIncludeFontPadding(false);
+        TextClock date = clock("EEE, d MMM", "EEE, d MMM", 15, 0xAFFFFFFF, regular);
+        date.setGravity(Gravity.RIGHT);
+        date.setIncludeFontPadding(false);
+        clockBox.addView(time, new LinearLayout.LayoutParams(-1, px(34)));
+        clockBox.addView(date, new LinearLayout.LayoutParams(-1, px(24)));
+        contentLayer.addView(clockBox, at(px(1600), px(50), px(216), px(78)));
+
+        View topSeparator = new View(this);
+        topSeparator.setBackground(gradient(0x00FFFFFF, 0x30FFFFFF, 0,
+                GradientDrawable.Orientation.LEFT_RIGHT));
+        topSeparator.setAlpha(0.55f);
+        contentLayer.addView(topSeparator, at(px(SIDE), px(145), px(1712), Math.max(1, px(1))));
+        heroChrome.add(topSeparator);
+
+        TextView eyebrow = text("SUA TV, DO SEU JEITO", 18, 0xAFFFFFFF, medium);
+        eyebrow.setLetterSpacing(0.16f);
+        contentLayer.addView(eyebrow, at(px(SIDE), px(174), -2, px(34)));
+        heroChrome.add(eyebrow);
+
+        TextView title = text(greeting(), 70, Color.WHITE, medium);
+        title.setLetterSpacing(-0.035f);
+        title.setIncludeFontPadding(false);
+        contentLayer.addView(title, at(px(SIDE), px(208), -2, px(86)));
+        heroChrome.add(title);
+
+        TextView subtitle = text("Escolha algo para assistir ou continue de onde parou.", 25, 0xBFFFFFFF, regular);
+        contentLayer.addView(subtitle, at(px(SIDE), px(305), -2, px(44)));
+        heroChrome.add(subtitle);
+
+        TextView appsTitle = text("Favoritos e Play Store", 24, Color.WHITE, medium);
+        contentLayer.addView(appsTitle, at(px(SIDE), px(376), -2, px(42)));
+        heroChrome.add(appsTitle);
+
+        TextView utilitiesTitle = text("Apps, entradas e sistema", 21, 0xDDFFFFFF, medium);
+        contentLayer.addView(utilitiesTitle, at(px(SIDE), px(770), -2, px(36)));
+        heroChrome.add(utilitiesTitle);
+
+        focusHint = text("Use o controle remoto para navegar", 17, 0x8FFFFFFF, regular);
+        focusHint.setGravity(Gravity.RIGHT);
+        contentLayer.addView(focusHint, at(px(1030), px(772), px(786), px(36)));
+        heroChrome.add(focusHint);
+
+        loadingStatus = text("Preparando seus apps…", 16, 0xAFFFFFFF, regular);
+        loadingStatus.setGravity(Gravity.RIGHT);
+        contentLayer.addView(loadingStatus, at(px(1420), px(380), px(396), px(32)));
+    }
+
+    private void scheduleBuildTiles() {
+        if (tilesBuildPosted || root == null) return;
+        tilesBuildPosted = true;
+        // Let Android draw the branded shell first. Package discovery and banner decoding are
+        // intentionally deferred so a cold boot never leaves the user staring at a black frame.
+        root.postDelayed(() -> {
+            tilesBuildPosted = false;
+            if (!dirty || isFinishing()) return;
+            dirty = false;
+            buildTiles();
+        }, lowRamProfile ? 96 : 64);
+    }
+
+    private void buildTiles() {
+        resetHeroImmediately();
+        for (View wrapper : dynamicWrappers) {
+            ViewParent parent = wrapper.getParent();
+            if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(wrapper);
+        }
+        dynamicWrappers.clear();
+        appCards.clear();
+        utilityCards.clear();
+        heroArts.clear();
+        featuredRow = null;
+        libraryScroller = null;
+        libraryScrollView = null;
+        pendingLibraryAlignment = null;
+
+        PackageManager pm = getPackageManager();
+        int available = getResources().getDisplayMetrics().widthPixels - 2 * px(SIDE);
+        int gap = px(34);
+        List<String> favorites = appList(pm);
+        List<String> primaryApps = new ArrayList<>(favorites);
+        if (launchIntent(pm, PLAY_STORE) != null && !primaryApps.contains(PLAY_STORE)) primaryApps.add(PLAY_STORE);
+        int primaryCount = Math.max(1, Math.min(PRIMARY_COLUMNS, primaryApps.size()));
+        int appWidth = (available - gap * (primaryCount - 1)) / primaryCount;
+        int appHeight = appWidth * 9 / 16;
+
+        featuredRow = new FrameLayout(this);
+        featuredRow.setClipChildren(false);
+        featuredRow.setClipToPadding(false);
+        contentLayer.addView(featuredRow, at(0, px(428),
+                getResources().getDisplayMetrics().widthPixels, appHeight + px(68)));
+        dynamicWrappers.add(featuredRow);
+
+        for (int i = 0; i < primaryApps.size() && i < PRIMARY_COLUMNS; i++) {
+            String pkg = primaryApps.get(i);
+            Intent launch = launchIntent(pm, pkg);
+            if (launch == null) continue;
+            String label = applicationLabel(pm, pkg);
+            Drawable banner = loadBanner(pm, pkg, launch);
+            Drawable icon = banner == null ? loadIcon(pm, pkg) : null;
+            int heroColor = heroColor(pkg);
+            Drawable heroDrawable = banner != null
+                    ? fitHero(copyDrawable(banner), heroColor)
+                    : copyDrawable(icon);
+            if (heroDrawable != null) {
+                heroArts.put(pkg, new HeroArt(heroDrawable, banner != null, heroColor));
+            }
+            View card = addTile(featuredRow, pkg, label, banner, icon, null,
+                    px(SIDE) + i * (appWidth + gap), 0, appWidth, appHeight, true);
+            appCards.add(card);
+        }
+
+        List<Utility> utilities = discoverLibrary(pm, primaryApps);
+        int inputNumber = 1;
+        for (TvInputInfo input : hdmiInputs()) {
+            String label = inputLabel(input);
+            if (label.equalsIgnoreCase("HDMI")) label = "HDMI " + inputNumber;
+            utilities.add(new Utility(input.getId(), label, LineIcon.HDMI, null));
+            inputNumber++;
+        }
+        utilities.add(new Utility(SETTINGS, "Ajustes", LineIcon.SETTINGS, null));
+
+        int utilityGap = px(20);
+        int utilityWidth = (available - utilityGap * (LIBRARY_COLUMNS - 1)) / LIBRARY_COLUMNS;
+        int utilityHeight = px(124);
+        int rowStride = utilityHeight + px(60);
+        int libraryViewportHeight = px(262);
+        int gridTopInset = px(12);
+        int rows = Math.max(1, (utilities.size() + LIBRARY_COLUMNS - 1) / LIBRARY_COLUMNS);
+        FrameLayout grid = new FrameLayout(this);
+        grid.setClipChildren(false);
+        grid.setClipToPadding(false);
+        // ScrollView alone is not a reliable clipping boundary on this MediaTek/Philips build:
+        // when focus scrolls to a lower row, hardware accelerated descendants can escape above
+        // its viewport and paint over the featured shelf. A dedicated outlined viewport makes
+        // the boundary explicit to both View and RenderThread.
+        FrameLayout libraryViewport = new ClippedFrameLayout(this);
+        libraryViewport.setClipChildren(true);
+        libraryViewport.setClipToPadding(true);
+
+        ScrollView scroller = new ScrollView(this);
+        scroller.setVerticalScrollBarEnabled(false);
+        scroller.setVerticalFadingEdgeEnabled(true);
+        scroller.setFadingEdgeLength(px(54));
+        scroller.setClipChildren(true);
+        scroller.setClipToPadding(true);
+        scroller.setFillViewport(true);
+        // The Philips implementation keeps a 250 ms focus-scroll running after focus callbacks,
+        // which would overwrite our exact row alignment. Card motion remains animated.
+        scroller.setSmoothScrollingEnabled(false);
+        scroller.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        int settlingSpace = Math.max(px(16), libraryViewportHeight - rowStride);
+        View bottomSettlingSpacer = new View(this);
+        bottomSettlingSpacer.setFocusable(false);
+        grid.addView(bottomSettlingSpacer, at(0, gridTopInset + rows * rowStride, 1, settlingSpace));
+        scroller.addView(grid, new ScrollView.LayoutParams(
+                available, gridTopInset + rows * rowStride + settlingSpace));
+        libraryViewport.addView(scroller, new FrameLayout.LayoutParams(-1, -1));
+        contentLayer.addView(libraryViewport, at(px(SIDE), px(806), available, libraryViewportHeight));
+        dynamicWrappers.add(libraryViewport);
+        libraryScroller = libraryViewport;
+        libraryScrollView = scroller;
+        for (int i = 0; i < utilities.size(); i++) {
+            Utility u = utilities.get(i);
+            int column = i % LIBRARY_COLUMNS;
+            int row = i / LIBRARY_COLUMNS;
+            View card = addTile(grid, u.key, u.label, null, u.icon, u.lineIcon,
+                    column * (utilityWidth + utilityGap), gridTopInset + row * rowStride,
+                    utilityWidth, utilityHeight, false);
+            utilityCards.add(card);
+        }
+
+        wireFocusNavigation();
+        if (!quickSettingsVisible) {
+            View restore = findByKey(focusedKey);
+            if (restore != null) restore.requestFocus();
+            else if (!appCards.isEmpty()) appCards.get(0).requestFocus();
+            else if (!utilityCards.isEmpty()) utilityCards.get(0).requestFocus();
+        } else if (!quickSettingsButtons.isEmpty()) {
+            quickSettingsButtons.get(0).requestFocus();
+        }
+        if (loadingStatus != null) {
+            loadingStatus.animate().cancel();
+            loadingStatus.animate().alpha(0f).setDuration(lowRamProfile ? 90 : 130)
+                    .withEndAction(() -> loadingStatus.setVisibility(View.GONE)).start();
+        }
+        // Cards can be rebuilt while the accessibility bridge is opening the panel. The modal
+        // remains the last root child, and this guard makes its z-order explicit after rebuilds.
+        if (quickSettingsOverlay != null) quickSettingsOverlay.bringToFront();
+    }
+
+    private void buildQuickSettings() {
+        quickSettingsOverlay = new FrameLayout(this);
+        quickSettingsOverlay.setVisibility(View.GONE);
+        quickSettingsOverlay.setAlpha(0f);
+        quickSettingsOverlay.setClipChildren(false);
+        quickSettingsOverlay.setClickable(true);
+
+        View scrim = new View(this);
+        scrim.setBackgroundColor(0x88000000);
+        scrim.setOnClickListener(view -> hideQuickSettings());
+        quickSettingsOverlay.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
+
+        quickSettingsSheet = new FrameLayout(this);
+        quickSettingsSheet.setClipChildren(false);
+        quickSettingsSheet.setPadding(px(46), px(50), px(46), px(42));
+        GradientDrawable sheetBackground = gradient(0xFB111A28, 0xFD070A10, px(34),
+                GradientDrawable.Orientation.TL_BR);
+        sheetBackground.setStroke(Math.max(1, px(1)), 0x38FFFFFF);
+        quickSettingsSheet.setBackground(sheetBackground);
+        quickSettingsSheet.setElevation(px(22));
+        FrameLayout.LayoutParams sheetParams = new FrameLayout.LayoutParams(px(640), -1, Gravity.RIGHT);
+        sheetParams.topMargin = px(22);
+        sheetParams.bottomMargin = px(22);
+        sheetParams.rightMargin = px(22);
+        quickSettingsOverlay.addView(quickSettingsSheet, sheetParams);
+
+        TextView eyebrow = text("PEDROTV", 15, 0x99FFFFFF, medium);
+        eyebrow.setLetterSpacing(0.18f);
+        quickSettingsSheet.addView(eyebrow, at(0, 0, px(548), px(28)));
+        TextView title = text("Ajustes rápidos", 40, Color.WHITE, medium);
+        title.setLetterSpacing(-0.025f);
+        quickSettingsSheet.addView(title, at(0, px(37), px(548), px(58)));
+        TextView subtitle = text("Controle sua TV sem sair da tela inicial.", 17, 0xAFFFFFFF, regular);
+        quickSettingsSheet.addView(subtitle, at(0, px(101), px(548), px(34)));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.VERTICAL);
+        actions.setClipChildren(false);
+        quickSettingsSheet.addView(actions, at(0, px(166), px(548), px(650)));
+        addQuickSetting(actions, "Rede e Wi‑Fi", "Conexão e depuração sem fio", Settings.ACTION_WIFI_SETTINGS);
+        addQuickSetting(actions, "Bluetooth e controles", "Acessórios, áudio e controle remoto",
+                Settings.ACTION_BLUETOOTH_SETTINGS);
+        addQuickSetting(actions, "Aplicativos", "Instalados, permissões e armazenamento",
+                Settings.ACTION_APPLICATION_SETTINGS);
+        addQuickSetting(actions, "Imagem", "Tela, resolução e preferências visuais",
+                Settings.ACTION_DISPLAY_SETTINGS);
+        addQuickSetting(actions, "Configurações completas", "Todas as opções do sistema",
+                Settings.ACTION_SETTINGS);
+
+        TextView footer = text("Pressione Voltar ou ← para fechar", 15, 0x82FFFFFF, regular);
+        footer.setGravity(Gravity.CENTER);
+        quickSettingsSheet.addView(footer, at(0, px(917), px(548), px(32)));
+        wireQuickSettingsFocus();
+        root.addView(quickSettingsOverlay, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void addQuickSetting(LinearLayout host, String title, String detail, String action) {
+        final FrameLayout button = new FrameLayout(this);
+        button.setId(View.generateViewId());
+        button.setFocusable(true);
+        button.setFocusableInTouchMode(false);
+        if (android.os.Build.VERSION.SDK_INT >= 26) button.setDefaultFocusHighlightEnabled(false);
+        button.setPadding(px(24), px(15), px(24), px(12));
+        final Drawable normal = glass(0x12FFFFFF, 0x20FFFFFF, 22);
+        final Drawable focused = glass(0x29FFFFFF, 0xFFFFFFFF, 22);
+        button.setBackground(normal);
+
+        TextView label = text(title, 22, Color.WHITE, medium);
+        button.addView(label, at(0, 0, px(450), px(34)));
+        TextView description = text(detail, 15, 0x9FFFFFFF, regular);
+        description.setSingleLine(true);
+        description.setEllipsize(TextUtils.TruncateAt.END);
+        button.addView(description, at(0, px(39), px(456), px(28)));
+        TextView arrow = text("›", 32, 0xAFFFFFFF, regular);
+        arrow.setGravity(Gravity.CENTER);
+        button.addView(arrow, at(px(475), px(15), px(38), px(48)));
+
+        button.setOnFocusChangeListener((view, hasFocus) -> {
+            button.setBackground(hasFocus ? focused : normal);
+            button.animate().cancel();
+            button.animate().translationX(hasFocus ? -px(7) : 0f)
+                    .scaleX(hasFocus ? (lowRamProfile ? 1.012f : 1.020f) : 1f)
+                    .scaleY(hasFocus ? (lowRamProfile ? 1.012f : 1.020f) : 1f)
+                    .setDuration(hasFocus ? (lowRamProfile ? 76 : 104) : (lowRamProfile ? 60 : 82))
+                    .setInterpolator(focusInterpolator).start();
+        });
+        button.setOnClickListener(view -> openSettingsAction(action));
+        button.setOnKeyListener((view, keyCode, event) -> {
+            if (event.getAction() == KeyEvent.ACTION_UP && keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                hideQuickSettings();
+                return true;
+            }
+            return false;
+        });
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, px(92));
+        params.bottomMargin = px(15);
+        host.addView(button, params);
+        quickSettingsButtons.add(button);
+    }
+
+    private void wireQuickSettingsFocus() {
+        for (int i = 0; i < quickSettingsButtons.size(); i++) {
+            View item = quickSettingsButtons.get(i);
+            item.setNextFocusUpId(quickSettingsButtons.get(Math.max(0, i - 1)).getId());
+            item.setNextFocusDownId(quickSettingsButtons.get(
+                    Math.min(quickSettingsButtons.size() - 1, i + 1)).getId());
+            // Right stays inside the modal; Left is intentionally handled as Close.
+            item.setNextFocusRightId(item.getId());
+        }
+    }
+
+    private void toggleQuickSettings() {
+        if (quickSettingsVisible) hideQuickSettings(); else showQuickSettings();
+    }
+
+    private void showQuickSettings() {
+        if (quickSettingsVisible || quickSettingsButtons.isEmpty()) return;
+        quickSettingsVisible = true;
+        quickSettingsRestoreFocus = getCurrentFocus();
+        quickSettingsOverlay.bringToFront();
+        quickSettingsOverlay.setVisibility(View.VISIBLE);
+        quickSettingsOverlay.setAlpha(0f);
+        quickSettingsSheet.setTranslationX(px(660));
+        int duration = lowRamProfile ? 145 : 190;
+        quickSettingsOverlay.animate().cancel();
+        quickSettingsSheet.animate().cancel();
+        quickSettingsOverlay.animate().alpha(1f).setDuration(duration).setInterpolator(focusInterpolator).start();
+        quickSettingsSheet.animate().translationX(0f).setDuration(duration)
+                .setInterpolator(focusInterpolator).start();
+        quickSettingsOverlay.requestLayout();
+        quickSettingsOverlay.invalidate();
+        quickSettingsOverlay.postOnAnimation(() -> {
+            if (quickSettingsVisible) quickSettingsButtons.get(0).requestFocus();
+        });
+    }
+
+    private void hideQuickSettings() {
+        if (!quickSettingsVisible) return;
+        quickSettingsVisible = false;
+        int duration = lowRamProfile ? 110 : 150;
+        quickSettingsOverlay.animate().cancel();
+        quickSettingsSheet.animate().cancel();
+        quickSettingsOverlay.animate().alpha(0f).setDuration(duration).setInterpolator(focusInterpolator).start();
+        quickSettingsSheet.animate().translationX(px(660)).setDuration(duration)
+                .setInterpolator(focusInterpolator).withEndAction(() -> {
+                    quickSettingsOverlay.setVisibility(View.GONE);
+                    if (quickSettingsRestoreFocus != null) quickSettingsRestoreFocus.requestFocus();
+                }).start();
+    }
+
+    private void openSettingsAction(String action) {
+        Intent intent = new Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (intent.resolveActivity(getPackageManager()) == null) {
+            intent = new Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        }
+        quickSettingsVisible = false;
+        quickSettingsOverlay.setVisibility(View.GONE);
+        try { startActivity(intent); }
+        catch (Exception ignored) { focusHint.setText("Não foi possível abrir este ajuste"); }
+    }
+
+    private View addTile(FrameLayout host, final String key, final String label, Drawable banner, Drawable appIcon,
+                         int[] lineIcon, int x, int y, int width, int height, boolean featured) {
+        final FrameLayout wrapper = new FrameLayout(this);
+        wrapper.setClipChildren(false);
+        wrapper.setClipToPadding(false);
+        // Do not pin cards in GPU memory or allocate a new layer on every key press. Property
+        // transforms operate on the existing hardware-accelerated display list.
+
+        final FrameLayout card = new FrameLayout(this);
+        card.setId(View.generateViewId());
+        card.setFocusable(true);
+        card.setFocusableInTouchMode(false);
+        if (android.os.Build.VERSION.SDK_INT >= 26) card.setDefaultFocusHighlightEnabled(false);
+        card.setTag(key);
+        card.setClipToOutline(true);
+        card.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        boolean store = PLAY_STORE.equals(key);
+        card.setBackground(store
+                ? gradient(0xFF2878F0, 0xFF1251BC, px(RADIUS), GradientDrawable.Orientation.TL_BR)
+                : glass(featured ? 0x1DFFFFFF : 0x16FFFFFF, 0x25FFFFFF, RADIUS));
+        final Drawable normalStroke = stroke(0x25FFFFFF, featured ? 2 : 1, RADIUS);
+        final Drawable focusedStroke = focusFrame(featured);
+        setCardForeground(card, normalStroke);
+
+        if (banner != null) {
+            ImageView image = new ImageView(this);
+            image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            image.setImageDrawable(fit(banner, width, height));
+            card.addView(image, new FrameLayout.LayoutParams(-1, -1));
+            View shade = new View(this);
+            GradientDrawable overlay = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[] {0x00000000, 0x12000000, 0x52000000});
+            overlay.setCornerRadius(px(RADIUS));
+            shade.setBackground(overlay);
+            card.addView(shade, new FrameLayout.LayoutParams(-1, -1));
+        } else {
+            LinearLayout inner = new LinearLayout(this);
+            inner.setOrientation(LinearLayout.VERTICAL);
+            inner.setGravity(Gravity.CENTER);
+            ImageView image = new ImageView(this);
+            int iconSize = featured ? px(72) : px(50);
+            if (lineIcon != null) image.setImageDrawable(new LineIcon(lineIcon));
+            else if (appIcon != null) image.setImageDrawable(fit(appIcon, iconSize, iconSize));
+            inner.addView(image, new LinearLayout.LayoutParams(iconSize, iconSize));
+            card.addView(inner, new FrameLayout.LayoutParams(-1, -1));
+        }
+
+        TextView caption = text(label, featured ? 21 : 18, 0xBFFFFFFF, medium);
+        caption.setAlpha(0.78f);
+        caption.setSingleLine(true);
+        caption.setEllipsize(TextUtils.TruncateAt.END);
+        caption.setGravity(featured ? Gravity.LEFT : Gravity.CENTER);
+        FrameLayout.LayoutParams captionParams = new FrameLayout.LayoutParams(width, px(featured ? 42 : 34));
+        captionParams.topMargin = height + px(featured ? 15 : 11);
+        wrapper.addView(card, new FrameLayout.LayoutParams(width, height));
+        wrapper.addView(caption, captionParams);
+
+        card.setOnFocusChangeListener((view, hasFocus) -> {
+            if (hasFocus) {
+                focusedKey = key;
+                if (featured) showHero(key); else hideHero();
+                focusHint.setText(label + "   •   OK para abrir");
+                if (!featured) alignLibraryRow(card, wrapper);
+            }
+            setCardForeground(card, hasFocus ? focusedStroke : normalStroke);
+            caption.setTextColor(hasFocus ? Color.WHITE : 0xBFFFFFFF);
+            wrapper.animate().cancel();
+            float focusedScale = lowRamProfile ? 1.035f : 1.052f;
+            int duration = hasFocus ? (lowRamProfile ? 118 : 145) : (lowRamProfile ? 92 : 110);
+            caption.animate().cancel();
+            caption.animate().alpha(hasFocus ? 1f : 0.78f)
+                    .translationY(hasFocus ? -px(2) : 0f)
+                    .setDuration(duration).setInterpolator(focusInterpolator).start();
+            wrapper.animate()
+                    .scaleX(hasFocus ? focusedScale : 1f)
+                    .scaleY(hasFocus ? focusedScale : 1f)
+                    .translationY(hasFocus ? -px(lowRamProfile ? 4 : (featured ? 8 : 5)) : 0f)
+                    // Dynamic Z shadows are disproportionately expensive on low-end TV GPUs.
+                    // The cached bright outline retains depth without a per-frame blur pass.
+                    .translationZ(0f)
+                    .setDuration(duration)
+                    .setInterpolator(focusInterpolator)
+                    .start();
+        });
+        card.setOnClickListener(v -> open(key));
+        card.setOnKeyListener((view, code, event) -> {
+            if (event.getAction() == KeyEvent.ACTION_UP &&
+                    (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER ||
+                            code == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+                open(key);
+                return true;
+            }
+            return false;
+        });
+
+        int wrapperHeight = height + px(featured ? 62 : 48);
+        host.addView(wrapper, at(x, y, width, wrapperHeight));
+        dynamicWrappers.add(wrapper);
+        return card;
+    }
+
+    private void alignLibraryRow(View focusTarget, View wrapper) {
+        if (libraryScrollView == null) return;
+        if (pendingLibraryAlignment != null) {
+            libraryScrollView.removeCallbacks(pendingLibraryAlignment);
+        }
+        final ScrollView scroll = libraryScrollView;
+        final int rowTop = Math.max(0, wrapper.getTop() - px(12));
+        pendingLibraryAlignment = () -> {
+            if (focusTarget.hasFocus() && scroll == libraryScrollView) scroll.scrollTo(0, rowTop);
+        };
+        // Philips applies its own reveal after focus dispatch. One frame later we commit the
+        // exact row boundary; the focus scale animation masks the tiny positional correction.
+        scroll.postDelayed(pendingLibraryAlignment, 32L);
+    }
+
+    private List<Utility> discoverLibrary(PackageManager pm, List<String> favorites) {
+        List<Utility> result = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        seen.add(getPackageName());
+        seen.add(PLAY_STORE);
+        seen.addAll(favorites);
+        for (String category : new String[] {Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER}) {
+            Intent query = new Intent(Intent.ACTION_MAIN).addCategory(category);
+            for (ResolveInfo info : pm.queryIntentActivities(query, 0)) {
+                String pkg = info.activityInfo.packageName;
+                if (seen.contains(pkg) || NOT_APPS.contains(pkg) || launchIntent(pm, pkg) == null) continue;
+                seen.add(pkg);
+                result.add(new Utility(pkg, applicationLabel(pm, pkg), null, loadIcon(pm, pkg)));
+            }
+        }
+        Collections.sort(result, (left, right) -> left.label.compareToIgnoreCase(right.label));
+        return result;
+    }
+
+    private void wireFocusNavigation() {
+        wireRow(appCards);
+        wireGrid(utilityCards, LIBRARY_COLUMNS);
+        if (!appCards.isEmpty() && !utilityCards.isEmpty()) {
+            for (int i = 0; i < appCards.size(); i++) {
+                int target = appCards.size() == 1 ? 0 :
+                        Math.round(i * (LIBRARY_COLUMNS - 1f) / (appCards.size() - 1f));
+                target = Math.min(utilityCards.size() - 1, target);
+                appCards.get(i).setNextFocusDownId(utilityCards.get(target).getId());
+            }
+            for (int i = 0; i < Math.min(LIBRARY_COLUMNS, utilityCards.size()); i++) {
+                int target = LIBRARY_COLUMNS == 1 ? 0 :
+                        Math.round(i * (appCards.size() - 1f) / (LIBRARY_COLUMNS - 1f));
+                utilityCards.get(i).setNextFocusUpId(appCards.get(target).getId());
+            }
+        }
+    }
+
+    private static void wireRow(List<View> row) {
+        for (int i = 0; i < row.size(); i++) {
+            View item = row.get(i);
+            if (i > 0) item.setNextFocusLeftId(row.get(i - 1).getId());
+            if (i + 1 < row.size()) item.setNextFocusRightId(row.get(i + 1).getId());
+        }
+    }
+
+    private static void wireGrid(List<View> items, int columns) {
+        for (int i = 0; i < items.size(); i++) {
+            View item = items.get(i);
+            int column = i % columns;
+            if (column > 0) item.setNextFocusLeftId(items.get(i - 1).getId());
+            if (column + 1 < columns && i + 1 < items.size()) {
+                item.setNextFocusRightId(items.get(i + 1).getId());
+            }
+            if (i >= columns) item.setNextFocusUpId(items.get(i - columns).getId());
+            if (i + columns < items.size()) item.setNextFocusDownId(items.get(i + columns).getId());
+        }
+    }
+
+    private void showHero(String key) {
+        HeroArt art = heroArts.get(key);
+        if (art == null) {
+            hideHero();
+            return;
+        }
+        animateHeroLayout(true);
+        if (key.equals(heroKey)) return;
+        heroKey = key;
+        heroGeneration++;
+        heroImage.animate().cancel();
+        heroTransitionShade.animate().cancel();
+        heroImage.setImageDrawable(null);
+        heroImage.setBackground(null);
+        heroImage.setImageDrawable(copyDrawable(art.drawable));
+        heroImage.setBackground(gradient(art.color, darken(art.color, 0.22f), 0,
+                GradientDrawable.Orientation.TL_BR));
+        if (art.banner) {
+            heroImage.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            heroImage.setPadding(0, 0, 0, 0);
+        } else {
+            heroImage.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            heroImage.setPadding(px(700), px(250), px(700), px(250));
+        }
+        heroImage.setAlpha(art.banner ? 0.74f : 0.68f);
+        // A solid-color veil gives the visual softness of a crossfade without allocating a
+        // second full-screen image surface on this 1.9 GB television.
+        heroTransitionShade.setAlpha(0.30f);
+        heroTransitionShade.animate().alpha(0f).setDuration(lowRamProfile ? 125 : 170)
+                .setInterpolator(focusInterpolator).start();
+    }
+
+    private void hideHero() {
+        if (!heroMode && heroImage.getDrawable() == null) return;
+        heroKey = null;
+        animateHeroLayout(false);
+        final int generation = ++heroGeneration;
+        heroImage.animate().cancel();
+        heroTransitionShade.animate().cancel();
+        heroTransitionShade.setAlpha(0f);
+        heroTransitionShade.animate().alpha(0.48f).setDuration(lowRamProfile ? 105 : 145)
+                .setInterpolator(focusInterpolator)
+                .withEndAction(() -> {
+                    if (generation == heroGeneration) {
+                        heroImage.setImageDrawable(null);
+                        heroImage.setBackground(null);
+                        heroImage.setAlpha(0f);
+                        heroTransitionShade.setAlpha(0f);
+                    }
+                }).start();
+    }
+
+    private void animateHeroLayout(boolean enabled) {
+        if (heroMode == enabled) return;
+        heroMode = enabled;
+        int duration = lowRamProfile ? 180 : 240;
+        float rowOffset = enabled ? px(184) : 0f;
+        float libraryOffset = enabled ? px(174) : 0f;
+        if (featuredRow != null) {
+            featuredRow.animate().cancel();
+            featuredRow.animate().translationY(rowOffset).setDuration(duration)
+                    .setInterpolator(focusInterpolator).start();
+        }
+        if (libraryScroller != null) {
+            libraryScroller.animate().cancel();
+            libraryScroller.animate().translationY(libraryOffset).alpha(enabled ? 0.42f : 1f)
+                    .setDuration(duration).setInterpolator(focusInterpolator).start();
+        }
+        for (View view : heroChrome) {
+            view.animate().cancel();
+            view.animate().alpha(enabled ? 0f : 1f)
+                    .translationY(enabled ? -px(14) : 0f)
+                    .setDuration(duration).setInterpolator(focusInterpolator).start();
+        }
+    }
+
+    private void resetHeroImmediately() {
+        heroMode = false;
+        heroKey = null;
+        heroGeneration++;
+        if (heroImage != null) {
+            heroImage.animate().cancel();
+            heroImage.setAlpha(0f);
+            heroImage.setImageDrawable(null);
+            heroImage.setBackground(null);
+        }
+        if (heroTransitionShade != null) {
+            heroTransitionShade.animate().cancel();
+            heroTransitionShade.setAlpha(0f);
+        }
+        for (View view : heroChrome) {
+            view.animate().cancel();
+            view.setAlpha(1f);
+            view.setTranslationY(0f);
+        }
+    }
+
+    private Drawable copyDrawable(Drawable drawable) {
+        if (drawable == null) return null;
+        Drawable.ConstantState state = drawable.getConstantState();
+        return state != null ? state.newDrawable(getResources()).mutate() : drawable;
+    }
+
+    private Drawable fitHero(Drawable drawable, int backgroundColor) {
+        if (drawable == null) return null;
+        int width = Math.max(1, px(960));
+        int height = Math.max(1, px(540));
+        try {
+            Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.RGB_565);
+            Canvas canvas = new Canvas(bitmap);
+            canvas.drawColor(backgroundColor);
+            int sourceWidth = drawable.getIntrinsicWidth();
+            int sourceHeight = drawable.getIntrinsicHeight();
+            if (sourceWidth <= 0 || sourceHeight <= 0) {
+                sourceWidth = width;
+                sourceHeight = height;
+            }
+            float ratio = Math.max(width / (float) sourceWidth, height / (float) sourceHeight);
+            int targetWidth = Math.round(sourceWidth * ratio);
+            int targetHeight = Math.round(sourceHeight * ratio);
+            drawable.setBounds((width - targetWidth) / 2, (height - targetHeight) / 2,
+                    (width + targetWidth) / 2, (height + targetHeight) / 2);
+            drawable.draw(canvas);
+            return new BitmapDrawable(getResources(), bitmap);
+        } catch (Throwable ignored) {
+            return drawable;
+        }
+    }
+
+    private static int heroColor(String key) {
+        if ("com.netflix.ninja".equals(key)) return 0xFF7D0710;
+        if ("br.com.pedroflix.tv".equals(key)) return 0xFF6D0715;
+        if ("com.google.android.youtube.tv".equals(key)) return 0xFF8C130F;
+        if ("com.globo.globotv".equals(key)) return 0xFF7A093D;
+        if (PLAY_STORE.equals(key)) return 0xFF1458A8;
+        return 0xFF17233C;
+    }
+
+    private static int darken(int color, float amount) {
+        return Color.rgb(Math.round(Color.red(color) * amount),
+                Math.round(Color.green(color) * amount),
+                Math.round(Color.blue(color) * amount));
+    }
+
+    private View findByKey(String key) {
+        if (key == null) return null;
+        for (View view : appCards) if (key.equals(view.getTag())) return view;
+        for (View view : utilityCards) if (key.equals(view.getTag())) return view;
+        return null;
+    }
+
+    private boolean saveConfig(Intent intent) {
+        String apps = intent == null ? null : intent.getStringExtra("apps");
+        if (apps == null) return false;
+        apps = apps.replace("\"", "").trim();
+        SharedPreferences.Editor editor = getSharedPreferences(PREFS, 0).edit();
+        if (apps.isEmpty() || apps.equalsIgnoreCase("auto")) editor.remove("apps");
+        else editor.putString("apps", apps);
+        editor.apply();
+        dirty = true;
+        return true;
+    }
+
+    private List<String> appList(PackageManager pm) {
+        List<String> result = new ArrayList<>();
+        String saved = getSharedPreferences(PREFS, 0).getString("apps", null);
+        String[] wanted = saved != null ? saved.split("[,\\s]+") : Apps.LIST;
+        for (String pkg : wanted) {
+            if (!pkg.isEmpty() && !result.contains(pkg) && launchIntent(pm, pkg) != null) result.add(pkg);
+        }
+        if (saved == null && result.size() < FAVORITE_COLUMNS) {
+            Intent query = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER);
+            for (ResolveInfo info : pm.queryIntentActivities(query, 0)) {
+                if (result.size() >= FAVORITE_COLUMNS) break;
+                String pkg = info.activityInfo.packageName;
+                int flags = info.activityInfo.applicationInfo.flags;
+                boolean stockSystem = (flags & ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                        (flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
+                if (stockSystem || result.contains(pkg) || NOT_APPS.contains(pkg) || pkg.equals(getPackageName())) continue;
+                result.add(pkg);
+            }
+        }
+        return result.size() > FAVORITE_COLUMNS ? result.subList(0, FAVORITE_COLUMNS) : result;
+    }
+
+    private void open(String key) {
+        Intent intent;
+        if (SETTINGS.equals(key)) {
+            intent = new Intent(Settings.ACTION_SETTINGS);
+        } else if (isInput(key)) {
+            intent = new Intent(Intent.ACTION_VIEW, TvContract.buildChannelUriForPassthroughInput(key));
+            Intent live = new Intent(intent).setClassName("com.android.tv", "com.android.tv.MainActivity");
+            if (live.resolveActivity(getPackageManager()) != null) intent = live;
+        } else {
+            intent = launchIntent(getPackageManager(), key);
+            if (intent == null) return;
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        try { startActivity(intent); }
+        catch (Exception ignored) { focusHint.setText("Não foi possível abrir " + key); }
+    }
+
+    private boolean openAssistant() {
+        Intent assist = new Intent(Intent.ACTION_ASSIST).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(assist);
+            return true;
+        } catch (Exception ignored) {
+            Intent googleAssistant = launchIntent(getPackageManager(), "com.google.android.katniss");
+            try {
+                if (googleAssistant == null) return false;
+                googleAssistant.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(googleAssistant);
+                return true;
+            } catch (Exception unavailable) {
+                focusHint.setText("Assistente do Google indisponível");
+                return false;
+            }
+        }
+    }
+
+    private static boolean isInput(String key) { return key != null && key.indexOf('/') > 0; }
+
+    private List<TvInputInfo> hdmiInputs() {
+        List<TvInputInfo> result = new ArrayList<>();
+        TvInputManager manager = (TvInputManager) getSystemService(Context.TV_INPUT_SERVICE);
+        if (manager == null) return result;
+        for (TvInputInfo input : manager.getTvInputList()) {
+            if (input.getType() == TvInputInfo.TYPE_HDMI && input.getParentId() == null && !input.isHidden(this)) {
+                result.add(input);
+            }
+        }
+        Collections.sort(result, (left, right) -> left.getId().compareTo(right.getId()));
+        return result.size() > MAX_INPUTS ? result.subList(0, MAX_INPUTS) : result;
+    }
+
+    private String inputLabel(TvInputInfo input) {
+        CharSequence custom = input.loadCustomLabel(this);
+        if (custom != null && custom.length() > 0) return custom.toString();
+        CharSequence label = input.loadLabel(this);
+        return label != null && label.length() > 0 ? label.toString() : "HDMI";
+    }
+
+    private static Intent launchIntent(PackageManager pm, String pkg) {
+        Intent intent = pm.getLeanbackLaunchIntentForPackage(pkg);
+        return intent != null ? intent : pm.getLaunchIntentForPackage(pkg);
+    }
+
+    private static String applicationLabel(PackageManager pm, String pkg) {
+        try { return pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString(); }
+        catch (Exception ignored) { return pkg; }
+    }
+
+    private static Drawable loadBanner(PackageManager pm, String pkg, Intent launch) {
+        try {
+            Drawable banner = pm.getActivityBanner(launch);
+            return banner != null ? banner : pm.getApplicationBanner(pkg);
+        } catch (Exception ignored) { return null; }
+    }
+
+    private static Drawable loadIcon(PackageManager pm, String pkg) {
+        try { return pm.getApplicationIcon(pkg); }
+        catch (Exception ignored) { return null; }
+    }
+
+    private static String greeting() {
+        int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+        if (hour < 12) return "Bom dia.";
+        if (hour < 18) return "Boa tarde.";
+        return "Boa noite.";
+    }
+
+    private Drawable background() {
+        GradientDrawable base = gradient(0xFF07111D, 0xFF050508, 0, GradientDrawable.Orientation.TL_BR);
+        GradientDrawable blue = radial(0x584A7DFF, 0.16f, 0.12f, px(1160));
+        GradientDrawable violet = radial(0x426D2B9C, 0.93f, 0.70f, px(1120));
+        GradientDrawable red = radial(0x26E62535, 0.49f, 1.17f, px(980));
+        GradientDrawable shade = gradient(0x05000000, 0xA9000000, 0, GradientDrawable.Orientation.TOP_BOTTOM);
+        for (GradientDrawable layer : new GradientDrawable[] {base, blue, violet, red, shade}) layer.setDither(true);
+        return new LayerDrawable(new Drawable[] {base, blue, violet, red, shade});
+    }
+
+    private static GradientDrawable radial(int color, float centerX, float centerY, float radius) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        drawable.setColors(new int[] {color, color & 0x00FFFFFF});
+        drawable.setGradientCenter(centerX, centerY);
+        drawable.setGradientRadius(radius);
+        return drawable;
+    }
+
+    private static GradientDrawable gradient(int start, int end, int radius, GradientDrawable.Orientation direction) {
+        GradientDrawable drawable = new GradientDrawable(direction, new int[] {start, end});
+        drawable.setCornerRadius(radius);
+        return drawable;
+    }
+
+    private GradientDrawable glass(int color, int border, int radius) {
+        GradientDrawable drawable = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[] {color, color & 0xDFFFFFFF});
+        drawable.setCornerRadius(px(radius));
+        drawable.setStroke(Math.max(1, px(1)), border);
+        return drawable;
+    }
+
+    private GradientDrawable stroke(int color, int width, int radius) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(Color.TRANSPARENT);
+        drawable.setCornerRadius(px(radius));
+        drawable.setStroke(Math.max(1, px(width)), color);
+        return drawable;
+    }
+
+    private Drawable focusFrame(boolean featured) {
+        GradientDrawable outer = stroke(0x78E62535, featured ? 7 : 6, RADIUS);
+        GradientDrawable inner = stroke(0xFFFFFFFF, featured ? 3 : 2, RADIUS - 2);
+        LayerDrawable frame = new LayerDrawable(new Drawable[] {outer, inner});
+        int inset = px(3);
+        frame.setLayerInset(1, inset, inset, inset, inset);
+        return frame;
+    }
+
+    private void setCardForeground(FrameLayout card, Drawable drawable) {
+        // Foreground drawables arrived in API 23. Older TVs still keep scale/elevation focus.
+        if (android.os.Build.VERSION.SDK_INT >= 23) card.setForeground(drawable);
+    }
+
+    private Drawable fit(Drawable drawable, int width, int height) {
+        try {
+            Bitmap bitmap = Bitmap.createBitmap(Math.max(1, width), Math.max(1, height), Bitmap.Config.ARGB_8888);
+            int sourceWidth = drawable.getIntrinsicWidth();
+            int sourceHeight = drawable.getIntrinsicHeight();
+            if (sourceWidth <= 0 || sourceHeight <= 0) { sourceWidth = width; sourceHeight = height; }
+            float ratio = Math.max(width / (float) sourceWidth, height / (float) sourceHeight);
+            int targetWidth = Math.round(sourceWidth * ratio);
+            int targetHeight = Math.round(sourceHeight * ratio);
+            drawable.setBounds((width - targetWidth) / 2, (height - targetHeight) / 2,
+                    (width - targetWidth) / 2 + targetWidth, (height - targetHeight) / 2 + targetHeight);
+            drawable.draw(new Canvas(bitmap));
+            return new BitmapDrawable(getResources(), bitmap);
+        } catch (Throwable ignored) { return drawable; }
+    }
+
+    private static void loadFonts() {
+        if (regular != null) return;
+        regular = fromFile("/system/fonts/MILanPro_Normal.ttf", Typeface.create("sans-serif", Typeface.NORMAL));
+        medium = fromFile("/system/fonts/MILanPro_SemiBold.ttf", Typeface.create("sans-serif-medium", Typeface.NORMAL));
+    }
+
+    private static Typeface fromFile(String path, Typeface fallback) {
+        try { return new File(path).exists() ? Typeface.createFromFile(path) : fallback; }
+        catch (Exception ignored) { return fallback; }
+    }
+
+    private TextView text(String value, int size, int color, Typeface typeface) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(size));
+        view.setTextColor(color);
+        view.setTypeface(typeface);
+        view.setIncludeFontPadding(false);
+        return view;
+    }
+
+    private TextClock clock(String format12, String format24, int size, int color, Typeface typeface) {
+        TextClock clock = new TextClock(this);
+        clock.setFormat12Hour(format12);
+        clock.setFormat24Hour(format24);
+        clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(size));
+        clock.setTextColor(color);
+        clock.setTypeface(typeface);
+        return clock;
+    }
+
+    private int px(int value) { return Math.round(value * scale); }
+
+    private static FrameLayout.LayoutParams at(int x, int y, int width, int height) {
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(width, height);
+        params.leftMargin = x;
+        params.topMargin = y;
+        return params;
+    }
+
+    private static final class Utility {
+        final String key;
+        final String label;
+        final int[] lineIcon;
+        final Drawable icon;
+        Utility(String key, String label, int[] lineIcon, Drawable icon) {
+            this.key = key;
+            this.label = label;
+            this.lineIcon = lineIcon;
+            this.icon = icon;
+        }
+    }
+
+    private static final class HeroArt {
+        final Drawable drawable;
+        final boolean banner;
+        final int color;
+
+        HeroArt(Drawable drawable, boolean banner, int color) {
+            this.drawable = drawable;
+            this.banner = banner;
+            this.color = color;
+        }
+    }
+
+    /**
+     * MediaTek's hardware renderer on this TV ignores ViewGroup clipping for some descendants
+     * translated by ScrollView focus navigation. Recording an explicit canvas clip prevents
+     * those display lists from leaking into the shelf without allocating an off-screen layer.
+     */
+    private static final class ClippedFrameLayout extends FrameLayout {
+        ClippedFrameLayout(Context context) { super(context); }
+
+        @Override protected void dispatchDraw(Canvas canvas) {
+            int checkpoint = canvas.save();
+            canvas.clipRect(0, 0, getWidth(), getHeight());
+            super.dispatchDraw(canvas);
+            canvas.restoreToCount(checkpoint);
+        }
+    }
+
+}

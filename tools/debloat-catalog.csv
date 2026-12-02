@@ -1,0 +1,17 @@
+package;tier;requires;title;why
+com.google.android.apps.tv.launcherx;seguro;home;Google TV Home;Tela inicial antiga: recomendações patrocinadas, anúncios e ~100 MB residentes. A PedroTv a substitui.
+com.google.android.tungsten.setupwraith;seguro;home;Recuperação da Home Google;Reativa a Home Google em segundo plano. Nesta Philips, desativar reinicia a depuração sem fio (reabra a porta ADB).
+com.google.android.tvrecommendations;seguro;;Recomendações da tela inicial Google;Coleta e baixa recomendações para a Home Google, que não é mais usada.
+com.google.android.leanbacklauncher.recommendations;seguro;;Recomendações (Android TV clássico);Mesma função em firmwares Android TV mais antigos.
+com.google.android.apps.tv.dreamx;seguro;;Modo Ambiente Google TV;Protetor de tela com fotos e recomendações; acorda rede e GPU em repouso.
+com.android.dreams.basic;seguro;;Protetores de tela básicos;Sem uso com o modo ambiente desligado.
+fusion.android.tv.demo;seguro;;Demonstração de loja Philips;Modo vitrine (RetailDisplayPhilips). Sem utilidade em casa.
+com.android.printspooler;seguro;;Serviço de impressão;TVs não imprimem.
+com.google.android.play.games;seguro;;Google Play Games;Serviço de jogos e conquistas; reinicia em segundo plano.
+com.google.android.feedback;recomendado;;Envio de feedback Google;Relatórios e feedback enviados ao Google.
+com.android.tv.feedbackconsent;recomendado;;Consentimento de feedback da TV;Fluxo de consentimento para envio de dados de uso.
+com.google.android.tv.bugreportsender;recomendado;;Envio de relatórios de erro;Envia relatórios de falhas ao Google.
+tv.samba.ssm;recomendado;;Samba TV (ACR);Reconhecimento automático de conteúdo: identifica o que passa na tela para publicidade. Só age se existir nesta TV.
+com.google.android.youtube.tvmusic;recomendado;;YouTube Music;App de música pré-instalado. Reative se usar.
+com.google.android.apps.mediashell;avancado;;Chromecast integrado;Grande consumidor de RAM residente. Desative SOMENTE se você não transmite do celular.
+com.google.android.videos;avancado;;Google TV / Play Filmes;Loja de filmes pré-instalada. Reative se usar.
